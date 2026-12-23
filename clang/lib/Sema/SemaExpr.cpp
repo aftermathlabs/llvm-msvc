@@ -19181,7 +19181,8 @@ void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
       else if (Func->getMostRecentDecl()->isInlined() && !LangOpts.GNUInline &&
                !Func->getMostRecentDecl()->hasAttr<GNUInlineAttr>()) {
         const llvm::Triple &Triple = Context.getTargetInfo().getTriple();
-        if (Triple.isOSWindows() || Triple.isOSBinFormatCOFF())
+        if (!LangOpts.CPlusPlus &&
+            (Triple.isOSWindows() || Triple.isOSBinFormatCOFF()))
           Func->getMostRecentDecl()->setImplicitlyInline(false);
         UndefinedButUsed.insert(std::make_pair(Func->getCanonicalDecl(), Loc));
       }
@@ -19217,9 +19218,11 @@ void Sema::MarkFunctionReferenced(SourceLocation Loc, FunctionDecl *Func,
   // when a function is not declared inline in a header file and then defined in a
   // source file with the inline keyword. In this case, we need to set the
   // `ImplicitlyInline` flag to false so that the function is not treated as
-  // explicitly inlined.
+  // explicitly inlined. This only applies to C; in C++ a definition may
+  // introduce inline after a non-inline declaration, and clearing it would
+  // emit a strong definition in every translation unit.
   const llvm::Triple &Triple = Context.getTargetInfo().getTriple();
-  if ((Triple.isOSWindows() || Triple.isOSBinFormatCOFF()) &&
+  if (!LangOpts.CPlusPlus && (Triple.isOSWindows() || Triple.isOSBinFormatCOFF()) &&
       Func->getMostRecentDecl() && Func->getFirstDecl() &&
       Func->getMostRecentDecl()->isInlined() &&
       !Func->getFirstDecl()->isInlined()) {
