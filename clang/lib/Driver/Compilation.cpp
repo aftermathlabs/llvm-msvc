@@ -300,36 +300,29 @@ void Compilation::ExecuteJobsMP(JobList &Jobs,
                                 FailingCommandList &FailingCommands,
                                 bool LogOnly) {
 #ifdef _WIN32
-  // Count the number of PCH (precompiled header) jobs.
-  int PCHCount = 0;
-  for (auto &Job : Jobs) {
-    bool HasPCH = false;
-    for (const char *Arg : Job.getArguments()) {
-      // Check if the argument is not null and is equal to "-emit-pch".
-      if (Arg && StringRef(Arg) == "-emit-pch") {
-        HasPCH = true;
-        break;
-      }
-    }
+  // A linker consumes the outputs of earlier jobs. Keep it and any subsequent
+  // jobs out of the worker pool until all of those outputs are ready.
+  SmallVector<const Command *> ParallelJobs;
+  auto FirstLink = Jobs.begin();
+  for (; FirstLink != Jobs.end(); ++FirstLink) {
+    const Command &Job = *FirstLink;
+    if (isa<LinkJobAction, LinkerWrapperJobAction>(Job.getSource()))
+      break;
+    if (Job.ExecDone)
+      continue;
 
-    if (HasPCH) {
-      ++PCHCount;
-      // Execute the current Job and check the return value
+    // Precompiled headers must be available before starting the workers.
+    if (llvm::any_of(Job.getArguments(), [](const char *Arg) {
+          return Arg && StringRef(Arg) == "-emit-pch";
+        })) {
       if (ExecuteJob(Job, FailingCommands, LogOnly) == 2)
         return;
+    } else {
+      ParallelJobs.push_back(&Job);
     }
   }
 
-  // Filter out such as "clang-cl.exe main.cpp".
-  if (Jobs.size() == 2 &&
-      StringRef(Jobs.getJobs()[1]->getArguments()[0]).starts_with("-out:"))
-    MPCoresNumber = 1;
-
-  // Determine the number of parallel jobs to execute
-  int MPJobsSize =
-      std::min(static_cast<int>(MPCoresNumber), static_cast<int>(Jobs.size()));
-  if (MPJobsSize <= 0)
-    MPJobsSize = 1;
+  const size_t MPJobsSize = std::min<size_t>(MPCoresNumber, ParallelJobs.size());
 
   struct MPJobsStruct {
     const Command *Commands = nullptr;
@@ -338,25 +331,19 @@ void Compilation::ExecuteJobsMP(JobList &Jobs,
   SmallVector<std::pair<int, MPJobsStruct>> MPJobs(MPJobsSize);
 
   // Iterate over the job list and execute the jobs in parallel
-  auto MPJobIt = Jobs.begin();
-  int MPJobsDone = 0;
-  while (MPJobsDone < (Jobs.size() - PCHCount)) {
+  auto MPJobIt = ParallelJobs.begin();
+  size_t MPJobsDone = 0;
+  while (MPJobsDone < ParallelJobs.size()) {
     for (auto &Item : MPJobs) {
       if (Item.second.Commands) {
         continue;
       }
 
-      if (MPJobIt == Jobs.end()) {
+      if (MPJobIt == ParallelJobs.end()) {
         break;
       }
 
-      Command &C = *MPJobIt++;
-      // Filter out the job already executed
-      if (C.ExecDone) {
-        // Reset the job information
-        Item = {};
-        continue;
-      }
+      const Command &C = **MPJobIt++;
 
       // Check if the inputs for the command are valid
       if (!InputsOk(C, FailingCommands)) {
@@ -428,6 +415,11 @@ void Compilation::ExecuteJobsMP(JobList &Jobs,
       return;
     }
   }
+
+  // ExecuteJob checks for failed inputs before launching each command.
+  for (; FirstLink != Jobs.end(); ++FirstLink)
+    if (ExecuteJob(*FirstLink, FailingCommands, LogOnly) == 2)
+      return;
 #endif
 }
 
